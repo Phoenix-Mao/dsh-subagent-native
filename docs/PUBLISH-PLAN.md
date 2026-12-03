@@ -1,6 +1,10 @@
 # 发布计划：subagent-native → DSH 社区
 
 > 状态：草案（2026-11-25）｜目标：让别的 DSH 用户能一条命令装上并安全使用本机 codex/claude 通道
+>
+> **发布记录（2026-12-03）**：`dsh-subagent-native@0.2.0` 已发布到 `registry.npmjs.org`（dist-tag `latest`）。
+> npm 现在强制两段式发布：`npm stage publish .` → `npm stage approve <stage-id>`，第二步需要浏览器或 OTP 完成 2FA。
+> 验证：tarball 27 个文件齐全；在干净目录 `npm i dsh-subagent-native@0.2.0` 后模块可加载（导出 `apply` / `resolveConfig`）。
 
 ## 一、发布路径（已核实的事实）
 
