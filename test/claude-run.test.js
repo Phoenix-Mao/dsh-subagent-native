@@ -107,6 +107,33 @@ test('runClaudeOnce：result 事件即完成，取 result 文本与 usage', asyn
   assert.equal(state.terminated, true);
 });
 
+test('buildClaudeArgs：续聊时带 --resume', () => {
+  const args = buildClaudeArgs({ resumeSessionId: 'sess-9' });
+  const index = args.indexOf('--resume');
+  assert.ok(index >= 0);
+  assert.equal(args[index + 1], 'sess-9');
+});
+
+test('runClaudeOnce：从 system 事件捕获会话 id（续聊要用）', async () => {
+  const { handle } = fakeHandle({
+    lines: [
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-7' }),
+      JSON.stringify({ type: 'result', subtype: 'success', result: 'ok', usage: { input_tokens: 1, output_tokens: 1 } }),
+    ],
+    keepAlive: true,
+  });
+  const value = await runClaudeOnce({
+    spawn: () => handle,
+    command: 'claude',
+    args: [],
+    cwd: 'C:\\work',
+    prompt: 'x',
+    graceMs: 200,
+    timeoutMinutes: 1,
+  });
+  assert.equal(value.sessionId, 'sess-7');
+});
+
 test('runClaudeOnce：区分 1 小时缓存写', async () => {
   const { handle } = fakeHandle({
     lines: [

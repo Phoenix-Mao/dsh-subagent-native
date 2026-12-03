@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Subagent Native",
-    "description": "把本机原生 codex / claude CLI 注册成 DSH 的子代理通道：走 CLI 原生配置与账号，框架可兜底派发，带并行扇出、预算护栏和成本核算。"
+    "description": "把本机原生 codex / claude CLI 注册成 DSH 的子代理通道：走 CLI 原生配置与账号，框架可兜底派发，带并行扇出、角色接力、预算护栏与成本核算；支持对同一工人**续聊**（CLI resume）和**运行回放**（对话式记录），完成通知里附 git 客观改动清单。"
   }
 }

@@ -225,6 +225,28 @@ npm test          # 152 用例（1 个 POSIX-only 用例在 Windows 上跳过）
 - 判定规则与难度打分**不含任何作者本机路径**（默认规则只按关键词分类：推理类→claude、执行类→codex）。
 - 插件包名只在 `lib/config.js` 的 `PACKAGE_NAME` 一处定义（发布时改这里 + `package.json` + `cordis.patch.yml`）。
 
+## 续聊（继续对话）
+
+每次运行的完成通知末尾会带一行 **`续聊 id：<runId>`**。主代理（或用户）可以用新工具继续问同一个工人：
+
+```
+subagent_native_continue({ run_id: "<续聊 id>", prompt: "那第二处改哪里？" })
+```
+
+- 底层用 CLI 自己的会话续跑：`claude --resume <id>` / `codex exec resume <id>`
+- 工人**记得它之前做过什么、读过什么**（实测：先让它记住 7742，续聊能答出 7742）
+- 续聊本身也是一次普通运行：走预算闸门、记历史、带 git 改动清单
+- 限制：`codex exec resume` 不接受 `-C/-s/--color`，沙箱沿用 CLI 原生配置；续聊仍是一次性问答，不是无限对话
+
+## 运行回放（记录）
+
+每次运行会把 CLI 的事件流转写成对话式记录，存在 <profile>/.subagent-native/transcripts/<runId>.jsonl：
+
+- 设置 → 子代理 →「调用记录」里，有记录的运行会多一个「记录」按钮，点开就是这次运行的完整过程（提问/答复/工具调用/元信息）
+- 记录只落在本机，不上传；每条文本截断到 6000 字符，最多保留最近 300 份
+- 读回接口：GET /api/subagent-native/transcript?run=<runId>
+
+用途：外部 CLI 子代理没有 DSH 会话，官方那套「轨迹」看不到；记录是它的替代——能核对它到底读了什么、跑了什么命令、说了什么。
 ## 历史（详细）
 
 `<profile>/.subagent-native/runs.jsonl`（每次运行一行）：

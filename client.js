@@ -105,6 +105,16 @@ window.__ModuleLoader__.load({
 .sne-bar { height: 6px; border-radius: 999px; background: var(--sne-panel2); overflow: hidden; border: 1px solid var(--sne-border); }
 .sne-bar > span { display: block; height: 100%; background: var(--sne-accent); }
 .sne-bar-warn > span { background: var(--sne-warn); }
+.sne-modal { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; padding: 24px; }
+.sne-modal-card { width: min(860px, 92vw); max-height: 78vh; display: flex; flex-direction: column; gap: 10px; overflow: hidden;
+  background: var(--sne-panel); border: 1px solid var(--sne-border2); border-radius: 14px; padding: 16px; }
+.sne-transcript { overflow: auto; display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+.sne-t-line { display: grid; grid-template-columns: 52px 1fr; gap: 8px; align-items: start; }
+.sne-t-role { color: var(--sne-fg2); font-size: 11px; padding-top: 2px; }
+.sne-t-text { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.sne-t-tool .sne-t-text { color: var(--sne-fg2); }
+.sne-t-meta .sne-t-text { color: var(--sne-idle); font-size: 11px; }
+.sne-t-thinking .sne-t-text { color: var(--sne-fg2); font-style: italic; }
 .sne-bar-err > span { background: var(--sne-err); }
 `;
 
@@ -571,6 +581,21 @@ window.__ModuleLoader__.load({
 
     function RecordsTab(props) {
       const { runs, decisions, summary, onClear, clearing } = props;
+      const [detail, setDetail] = useState(null);
+      const ROLE_TEXT = { assistant: '答复', user: '提问', tool: '工具', thinking: '思考', meta: '元信息' };
+
+      const openTranscript = async (runId) => {
+        setDetail({ runId, rows: [], loading: true, error: null });
+        try {
+          const response = await fetch(`/api/subagent-native/transcript?run=${encodeURIComponent(runId)}`);
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
+          setDetail({ runId, rows: body.rows ?? [], loading: false, error: null });
+        } catch (cause) {
+          setDetail({ runId, rows: [], loading: false, error: String(cause?.message ?? cause) });
+        }
+      };
+
       const tbody = (runs ?? []).map((run) =>
         h(
           'tr',
@@ -593,6 +618,13 @@ window.__ModuleLoader__.load({
             'td',
             null,
             h('span', { className: `sne-chip sne-chip-${STOP_TONE[run.stopReason] ?? 'idle'}` }, STOP_TEXT[run.stopReason] ?? run.stopReason ?? '未知'),
+          ),
+          h(
+            'td',
+            null,
+            run.hasTranscript
+              ? h('button', { className: 'sne-btn sne-btn-sm', onClick: () => openTranscript(run.id) }, '记录')
+              : h('span', { className: 'sne-hint' }, '—'),
           ),
         ),
       );
@@ -637,7 +669,7 @@ window.__ModuleLoader__.load({
               h(
                 'tr',
                 null,
-                ['时间', '通道', '模型', '触发', '扇出', '耗时', '成本', '结果'].map((label) => h('th', { key: label }, label)),
+                ['时间', '通道', '模型', '触发', '扇出', '耗时', '成本', '结果', '记录'].map((label) => h('th', { key: label }, label)),
               ),
             ),
             tbody.length > 0
@@ -648,7 +680,7 @@ window.__ModuleLoader__.load({
                   h(
                     'tr',
                     null,
-                    h('td', { colSpan: 8 }, h('div', { className: 'sne-empty' }, '还没有调用记录')),
+                    h('td', { colSpan: 9 }, h('div', { className: 'sne-empty' }, '还没有调用记录')),
                   ),
                 ),
           ),

@@ -21,6 +21,7 @@ import { buildCodexArgs, runCodexOnce } from './lib/codex-run.js';
 import { applyThreshold, countPaths, estimateDifficulty } from './lib/difficulty.js';
 import { captureBaseline, describeChanges, diffSince } from './lib/git-snapshot.js';
 import { buildRecord, createHistoryStore, estimateFailedCost, preview, projectCost, summarize } from './lib/history.js';
+import { normalizeTranscript, pruneTranscripts, readTranscript, writeTranscript } from './lib/transcript.js';
 import { claudeEffectiveConfig, codexEffectiveConfig } from './lib/native-config.js';
 import { missingCliMessage, summarizeCli } from './lib/cli-probe.js';
 import { DEFAULT_RULES, decideByRules, validateRules } from './lib/rules.js';
@@ -111,6 +112,7 @@ export function apply(ctx, rawConfig) {
   const dataDir = cfg.history.dir || path.join(profileDir, '.subagent-native');
   const runsFile = path.join(dataDir, 'runs.jsonl');
   const decisionsFile = path.join(dataDir, 'decisions.jsonl');
+  const transcriptsDir = path.join(dataDir, 'transcripts');
   const store = createHistoryStore({ file: runsFile, limit: cfg.history.limit });
   let runs = store.load();
   const decisionLog = createDecisionLog({ file: decisionsFile });
@@ -270,6 +272,17 @@ export function apply(ctx, rawConfig) {
     ctx.logger?.warn?.('[subagent-native] subagents/subprocess 服务不可用，provider 与兜底触发都不会启用');
   }
 
+  /** 健康状态：排查「插件在跑但工具不出现」时直接看这里。 */
+  const health = {
+    hasSubagents: Boolean(subagents),
+    hasSubprocess: Boolean(subprocess),
+    canDispatch,
+    exposeProviders: null,
+    registered: [],
+    lastError: null,
+    updatedAt: Date.now(),
+  };
+
   // ── 通道定义 ────────────────────────────────────────────────────────
   const channels = {
     codex: {
@@ -280,8 +293,9 @@ export function apply(ctx, rawConfig) {
       permissionMode: null,
       timeoutMinutes: cfg.codex.timeoutMinutes,
       graceMs: cfg.codex.graceMs,
-      buildArgs: ({ cwd, readOnly }) =>
+      buildArgs: ({ cwd, readOnly, resumeSessionId }) =>
         buildCodexArgs({
+          resumeSessionId,
           cwd,
           model: cfg.codex.model,
           effort: cfg.codex.effort,
@@ -299,8 +313,9 @@ export function apply(ctx, rawConfig) {
       permissionMode: cfg.claude.permissionMode,
       timeoutMinutes: cfg.claude.timeoutMinutes,
       graceMs: cfg.claude.graceMs,
-      buildArgs: ({ readOnly }) =>
+      buildArgs: ({ readOnly, resumeSessionId }) =>
         buildClaudeArgs({
+          resumeSessionId,
           model: cfg.claude.model,
           effort: cfg.claude.effort,
           permissionMode: cfg.claude.permissionMode,
@@ -357,14 +372,43 @@ export function apply(ctx, rawConfig) {
         const trigger = labelMatch || relayStage ? 'framework' : 'model';
         const fanout = labelMatch?.[2] ? { index: Number(labelMatch[2]), total: Number(labelMatch[3]) } : null;
 
+        // 续聊：label 形如 cont:<runId>，用那次运行的 CLI 会话 id 接着聊
+        const contMatch = /^cont:(.+)$/.exec(label);
+        const contRunId = contMatch ? contMatch[1] : null;
+        let resumeSessionId = null;
+        let contCwd = null;
+        if (contRunId) {
+          const saved = cliSessions.get(contRunId);
+          if (!saved?.cliSessionId) {
+            throw new Error(`subagent-native(${channelKey}): 找不到可续聊的运行 ${contRunId}（可能历史被清空或该运行没有 CLI 会话 id）`);
+          }
+          if (saved.channel !== channelKey) {
+            throw new Error(`subagent-native(${channelKey}): 该运行属于 ${saved.channel} 通道，不能用 ${channelKey} 续聊`);
+          }
+          resumeSessionId = saved.cliSessionId;
+          contCwd = saved.cwd;
+        }
+        const runCwd = contCwd || cwd;
+        const resumeVerdict = checkCwd(runCwd);
+        if (!resumeVerdict.ok) throw new Error(`subagent-native(${channelKey}): ${resumeVerdict.reason}`);
+
         const cancelRef = {};
         const spawnFn = (spec) => subprocess.spawn(spec);
+        // 诊断：把本次真正用的 argv 记进 health（排查续聊等参数问题）
+        const argvPreview = channel.buildArgs({ cwd: runCwd, readOnly, resumeSessionId });
+        health.lastRunArgs = {
+          channel: channelKey,
+          resumed: resumeSessionId,
+          argv: argvPreview.slice(0, 14),
+          at: Date.now(),
+        };
         // 运行前快照：之后用它回答「到底改了哪些文件」（非 git 目录返回 null）
-        const baseline = await captureBaseline({ spawn: spawnFn, cwd });
+        const baseline = await captureBaseline({ spawn: spawnFn, cwd: runCwd });
         const promise = channel.run({
           spawn: spawnFn,
-          args: channel.buildArgs({ cwd, readOnly }),
-          cwd,
+          args: argvPreview,
+        collectEvents: true,
+          cwd: runCwd,
           prompt,
           timeoutMinutes: channel.timeoutMinutes,
           graceMs: channel.graceMs,
@@ -380,9 +424,16 @@ export function apply(ctx, rawConfig) {
             async (value) => {
               inFlight.delete(id);
               // 运行后对比：把客观改动清单附到结果里，并写进历史
-              const diff = await diffSince({ spawn: spawnFn, cwd, baseline });
+              const diff = await diffSince({ spawn: spawnFn, cwd: runCwd, baseline });
               // 配置留空时模型/强度由 CLI 原生配置决定，日志里要记生效值
               const effective = channelKey === 'codex' ? codexEffectiveConfig() : claudeEffectiveConfig();
+              // 回放：把这次的事件流转写成对话式记录（失败不影响主流程）
+              const transcriptRows = value.events ? normalizeTranscript(channelKey, value.events) : [];
+              const transcriptPath =
+                transcriptRows.length > 0
+                  ? writeTranscript({ dir: transcriptsDir, runId: id, channel: channelKey, rows: transcriptRows })
+                  : null;
+              if (transcriptPath) pruneTranscripts({ dir: transcriptsDir, keep: 300 });
               recordRun({
                 id,
                 startedAt,
@@ -392,7 +443,7 @@ export function apply(ctx, rawConfig) {
                 model: channel.model || effective.model,
                 effort: channel.effort || effective.effort,
                 permissionMode: readOnly && channelKey === 'claude' ? CLAUDE_READ_ONLY_MODE : channel.permissionMode,
-                cwd,
+                cwd: runCwd,
                 trigger,
                 fanout,
                 relay: relayStage,
@@ -406,18 +457,29 @@ export function apply(ctx, rawConfig) {
                 problems: value.problems,
                 stderrTail: value.stderrTail,
                 timeoutMinutes: channel.timeoutMinutes,
+                cliSessionId: value.sessionId,
+                hasTranscript: Boolean(transcriptPath),
                 git: diff
                   ? { changedFiles: diff.changedFiles, untrackedAdded: diff.untrackedAdded, stat: diff.stat }
                   : null,
               });
               const diagnostic = value.problems?.length ? value.problems.slice(0, 5).join('；') : undefined;
+              // 记下 CLI 会话 id：之后可以用 subagent_native_continue 接着聊
+              if (value.sessionId) {
+                cliSessions.set(id, { channel: channelKey, cliSessionId: value.sessionId, cwd: runCwd, at: Date.now() });
+              }
               const changeNote = diff
                 ? describeChanges(diff)
                 : baseline
                   ? '\n\n## 改动清单（git）\n- 未能取得对比结果'
                   : '\n\n## 改动清单（git）\n- 非 git 目录，无法列出改动';
+              const continueNote = value.sessionId
+                ? `\n\n- 续聊 id：${id}${contRunId ? `（本次是对 ${contRunId} 的续聊）` : ''}`
+                : '';
               return {
-                output: value.answer ? [{ type: 'text', text: `${value.answer}${changeNote}` }] : [{ type: 'text', text: changeNote }],
+                output: value.answer
+                  ? [{ type: 'text', text: `${value.answer}${changeNote}${continueNote}` }]
+                  : [{ type: 'text', text: `${changeNote}${continueNote}`.trim() }],
                 ...(diagnostic ? { diagnostic } : {}),
                 stopReason: simplifyStop(value.stopReason),
               };
@@ -445,6 +507,8 @@ export function apply(ctx, rawConfig) {
   // 只有用户显式开启（工具或框架派发）才注册 provider：
   // 没注册时 dsh-tool-subagent 只会记一条日志、等 provider 出现再挂载，工具对模型不可见。
   const exposeProviders = cfg.tools.enabled || cfg.auto.enabled;
+  health.exposeProviders = exposeProviders;
+  health.updatedAt = Date.now();
   if (canDispatch) {
     ctx.effect(() => {
       const disposers = [];
@@ -454,9 +518,16 @@ export function apply(ctx, rawConfig) {
       }
       for (const key of ['codex', 'claude']) {
         if (!channels[key].enabled) continue;
-        disposers.push(subagents.registerProvider(makeProvider(key)));
-        diag(`已注册 provider ${channels[key].name}`);
+        try {
+          disposers.push(subagents.registerProvider(makeProvider(key)));
+          health.registered.push(channels[key].name);
+          diag(`已注册 provider ${channels[key].name}`);
+        } catch (error) {
+          health.lastError = String(error?.message ?? error);
+          diag(`注册 provider ${channels[key].name} 失败：${health.lastError}`);
+        }
       }
+      health.updatedAt = Date.now();
       return () => {
         for (const dispose of disposers) {
           try {
@@ -466,6 +537,91 @@ export function apply(ctx, rawConfig) {
           }
         }
       };
+    });
+  }
+
+  // ── 续聊：把 CLI 会话 id 存起来，允许对同一次运行继续提问 ────────────
+  const cliSessions = new Map(); // runId -> { channel, cliSessionId, cwd, at }
+  for (const run of runs) {
+    if (run?.cliSessionId && run?.id) {
+      cliSessions.set(run.id, {
+        channel: run.channel,
+        cliSessionId: run.cliSessionId,
+        cwd: run.cwd,
+        at: run.endedAt ?? run.startedAt ?? 0,
+      });
+    }
+  }
+  if (cliSessions.size > 200) {
+    const trimmed = [...cliSessions.entries()].sort((a, b) => (b[1].at ?? 0) - (a[1].at ?? 0)).slice(0, 200);
+    cliSessions.clear();
+    for (const [key, value] of trimmed) cliSessions.set(key, value);
+  }
+
+  if (canDispatch && exposeProviders) {
+    health.continueTool = 'pending';
+    ctx.inject(['tools'], (toolsCtx) => {
+      health.toolsService = Boolean(toolsCtx?.tools);
+      // 工具定义直接按注册表里的归一化形状构造（parameters 是 JSON Schema），
+      // 不 import dsh-tools：插件目录不是 DSH 安装目录，裸包名解析会挂起。
+      const definition = {
+        name: 'subagent_native_continue',
+        description:
+          'Continue an earlier native CLI subagent run with a follow-up question. Pass the run id printed in that run\'s completion notice ("续聊 id"). The CLI resumes its own conversation, so it remembers what it already did and read; it still cannot see this conversation. Starts a new managed run whose result comes back like any other subagent.',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['run_id', 'prompt'],
+          properties: {
+            run_id: {
+              type: 'string',
+              description: 'Run id from the completion notice of the run you want to continue.',
+            },
+            prompt: {
+              type: 'string',
+              description: 'The follow-up message, built on what the subagent already reported.',
+            },
+          },
+        },
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['kind', 'name'],
+            properties: { kind: { type: 'string' }, name: { type: 'string' } },
+          },
+          render: (args, value) => [{ type: 'text', text: `continued subagent ${value?.name ?? 'agent'}` }],
+        },
+        async execute(args, exec) {
+          const parent = exec.agent;
+          if (!parent) throw new Error('subagent_native_continue 需要一个调用方 agent');
+          const saved = cliSessions.get(String(args.run_id));
+          if (!saved?.cliSessionId) throw new Error(`找不到可续聊的运行 ${args.run_id}`);
+          const providerName = saved.channel === 'codex' ? cfg.codex.providerName : cfg.claude.providerName;
+          const activation = await subagents.startActivation({
+            provider: providerName,
+            label: `cont:${args.run_id}`,
+            prompt: [{ type: 'text', text: String(args.prompt) }],
+            parent,
+            signal: exec.signal,
+            delivery: 'parent',
+          });
+          return { kind: 'activation', name: activation?.name ?? 'agent' };
+        },
+      };
+      let dispose;
+      try {
+        dispose = ctx.effect(() => {
+          const unregister = toolsCtx.tools.register(definition);
+          return () => unregister();
+        });
+        health.continueTool = 'registered';
+        diag('已注册续聊工具 subagent_native_continue');
+      } catch (error) {
+        health.continueTool = `register-failed: ${error?.message ?? error}`;
+        diag(`续聊工具注册失败：${health.continueTool}`);
+      }
+      void dispose;
     });
   }
 
@@ -1028,10 +1184,32 @@ export function apply(ctx, rawConfig) {
               decisions: decisions.slice(-50).reverse(),
               budget: budgetState(),
               config: configSnapshot(),
-              files: { runs: runsFile, decisions: decisionsFile },
+              health,
+              files: { runs: runsFile, decisions: decisionsFile, transcripts: transcriptsDir },
               auto: { enabled: cfg.auto.enabled, mode: cfg.auto.mode, thresholds: cfg.auto.thresholds },
               team: { enabled: cfg.team.enabled, maxParallel: cfg.team.maxParallel, minTargets: cfg.team.minTargets },
             }),
+        }),
+      );
+      disposers.push(
+        webServer.register({
+          kind: 'exact',
+          path: '/api/subagent-native/transcript',
+          handler: async (req, res) => {
+            const send = (status, value) => {
+              res.statusCode = status;
+              res.setHeader('content-type', 'application/json; charset=utf-8');
+              res.setHeader('cache-control', 'no-store');
+              res.end(JSON.stringify(value));
+            };
+            if (req.method !== 'GET') return send(405, { error: 'method not allowed' });
+            const url = new URL(req.url ?? '/', 'http://localhost');
+            const runId = url.searchParams.get('run') ?? '';
+            const rows = readTranscript({ dir: transcriptsDir, runId });
+            if (rows === null) return send(404, { error: '没有这次运行的记录' });
+            const run = runs.find((item) => item.id === runId) ?? null;
+            return send(200, { run, rows });
+          },
         }),
       );
       disposers.push(

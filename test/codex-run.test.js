@@ -71,6 +71,36 @@ test('buildCodexArgs：方案段固定只读沙箱且忽略额外参数', () => 
   assert.equal(args.includes('--dangerously-bypass-approvals-and-sandbox'), false);
 });
 
+test('buildCodexArgs：续聊时走 exec resume 子命令', () => {
+  const args = buildCodexArgs({ cwd: 'C:\\repo', resumeSessionId: 'abc-123' });
+  assert.deepEqual(args.slice(0, 4), ['exec', 'resume', 'abc-123', '--json']);
+  assert.equal(args[args.length - 1], '-');
+  // resume 子命令不认 -C / -s / --color
+  assert.equal(args.includes('-C'), false);
+  assert.equal(args.includes('-s'), false);
+  assert.equal(args.includes('--color'), false);
+});
+
+test('runCodexOnce：从 thread.started 捕获会话 id（续聊要用）', async () => {
+  const { handle } = fakeHandle({
+    lines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'th-1' }),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }),
+    ],
+    keepAlive: true,
+  });
+  const value = await runCodexOnce({
+    spawn: () => handle,
+    command: 'codex',
+    args: [],
+    cwd: 'C:\\work',
+    prompt: 'x',
+    graceMs: 200,
+    timeoutMinutes: 1,
+  });
+  assert.equal(value.sessionId, 'th-1');
+});
+
 test('runCodexOnce：见到 turn.completed 即判完成并主动 terminate', async () => {
   const { handle, state } = fakeHandle({
     lines: [
