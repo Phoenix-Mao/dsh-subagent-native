@@ -265,18 +265,16 @@ export function apply(ctx, rawConfig) {
     );
   };
 
-  const subagents = ctx.get('subagents');
-  const subprocess = ctx.get('subprocess');
-  const canDispatch = Boolean(subagents && typeof subagents.registerProvider === 'function' && subprocess && typeof subprocess.spawn === 'function');
-  if (!canDispatch) {
-    ctx.logger?.warn?.('[subagent-native] subagents/subprocess 服务不可用，provider 与兜底触发都不会启用');
-  }
+  // 服务可能比 apply 晚就绪：一次性 ctx.get 会在重启后永久拿不到（实测踩过）。
+  // 用 ctx.inject 等它就绪，再注册 provider 与工具。
+  let subagents = null;
+  let subprocess = null;
 
   /** 健康状态：排查「插件在跑但工具不出现」时直接看这里。 */
   const health = {
-    hasSubagents: Boolean(subagents),
-    hasSubprocess: Boolean(subprocess),
-    canDispatch,
+    hasSubagents: false,
+    hasSubprocess: false,
+    canDispatch: false,
     exposeProviders: null,
     registered: [],
     lastError: null,
@@ -509,7 +507,38 @@ export function apply(ctx, rawConfig) {
   const exposeProviders = cfg.tools.enabled || cfg.auto.enabled;
   health.exposeProviders = exposeProviders;
   health.updatedAt = Date.now();
-  if (canDispatch) {
+  // ── 续聊：把 CLI 会话 id 存起来，允许对同一次运行继续提问 ────────────
+  const cliSessions = new Map(); // runId -> { channel, cliSessionId, cwd, at }
+  for (const run of runs) {
+    if (run?.cliSessionId && run?.id) {
+      cliSessions.set(run.id, {
+        channel: run.channel,
+        cliSessionId: run.cliSessionId,
+        cwd: run.cwd,
+        at: run.endedAt ?? run.startedAt ?? 0,
+      });
+    }
+  }
+  if (cliSessions.size > 200) {
+    const trimmed = [...cliSessions.entries()].sort((a, b) => (b[1].at ?? 0) - (a[1].at ?? 0)).slice(0, 200);
+    cliSessions.clear();
+    for (const [key, value] of trimmed) cliSessions.set(key, value);
+  }
+
+
+  ctx.inject(['subagents', 'subprocess'], (svcCtx) => {
+    subagents = svcCtx.subagents;
+    subprocess = svcCtx.subprocess;
+    health.hasSubagents = Boolean(subagents);
+    health.hasSubprocess = Boolean(subprocess);
+    health.canDispatch = Boolean(
+      subagents && typeof subagents.registerProvider === 'function' && subprocess && typeof subprocess.spawn === 'function',
+    );
+    health.updatedAt = Date.now();
+    if (!health.canDispatch) {
+      diag('subagents/subprocess 服务仍不可用，稍后重试注册');
+      return;
+    }
     ctx.effect(() => {
       const disposers = [];
       if (!exposeProviders) {
@@ -538,27 +567,9 @@ export function apply(ctx, rawConfig) {
         }
       };
     });
-  }
 
-  // ── 续聊：把 CLI 会话 id 存起来，允许对同一次运行继续提问 ────────────
-  const cliSessions = new Map(); // runId -> { channel, cliSessionId, cwd, at }
-  for (const run of runs) {
-    if (run?.cliSessionId && run?.id) {
-      cliSessions.set(run.id, {
-        channel: run.channel,
-        cliSessionId: run.cliSessionId,
-        cwd: run.cwd,
-        at: run.endedAt ?? run.startedAt ?? 0,
-      });
-    }
-  }
-  if (cliSessions.size > 200) {
-    const trimmed = [...cliSessions.entries()].sort((a, b) => (b[1].at ?? 0) - (a[1].at ?? 0)).slice(0, 200);
-    cliSessions.clear();
-    for (const [key, value] of trimmed) cliSessions.set(key, value);
-  }
 
-  if (canDispatch && exposeProviders) {
+    if (exposeProviders) {
     health.continueTool = 'pending';
     ctx.inject(['tools'], (toolsCtx) => {
       health.toolsService = Boolean(toolsCtx?.tools);
@@ -624,6 +635,7 @@ export function apply(ctx, rawConfig) {
       void dispose;
     });
   }
+  });
 
   // ── 框架兜底触发 ────────────────────────────────────────────────────
   const states = new Map(); // agentId -> { lastPromptKey, runsThisTurn, lastRunAt, current, difficulty }
@@ -871,6 +883,10 @@ export function apply(ctx, rawConfig) {
   };
 
   const dispatch = async (agent, state, prompt, decision, signal, turnSignal) => {
+    if (!subagents || !subprocess) {
+      appendDecision({ at: Date.now(), agent: agent.id, action: 'skipped', reason: 'subagents/subprocess 服务未就绪' });
+      return;
+    }
     const channel = channels[decision.route];
     if (!channel || !channel.enabled) {
       appendDecision({ at: Date.now(), agent: agent.id, route: decision.route, action: 'skipped', reason: '通道未启用' });
