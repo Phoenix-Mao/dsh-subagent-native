@@ -580,7 +580,7 @@ window.__ModuleLoader__.load({
     }
 
     function RecordsTab(props) {
-      const { runs, decisions, summary, onClear, clearing } = props;
+      const { runs, decisions, summary, onClear, clearing, running } = props;
       const [detail, setDetail] = useState(null);
       const ROLE_TEXT = { assistant: '答复', user: '提问', tool: '工具', thinking: '思考', meta: '元信息' };
 
@@ -655,6 +655,14 @@ window.__ModuleLoader__.load({
             h('span', { key }, `${TRIGGER_TEXT[key] ?? key} `, h('b', null, count), ' 次'),
           ),
           h('span', null, '未完成 ', h('b', null, summary?.failures ?? 0), ' 次'),
+          (running ?? []).length > 0
+            ? h(
+                'span',
+                { className: 'sne-chip sne-chip-warn', title: (running ?? []).map((item) => item.cwd ?? '').join('\n') },
+                `正在运行 ${(running ?? []).length} 个：` +
+                  (running ?? []).map((item) => `${CHANNEL_TEXT[item.channel] ?? item.channel} ${fmtDuration(item.elapsedMs)}`).join('、'),
+              )
+            : null,
         ),
 
         h(
@@ -856,6 +864,7 @@ window.__ModuleLoader__.load({
               ),
             )
           : h(RecordsTab, {
+              running: data.running,
               runs: data.runs,
               decisions: data.decisions,
               summary,

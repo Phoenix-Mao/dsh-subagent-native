@@ -342,7 +342,7 @@ export function apply(ctx, rawConfig) {
         const projected = projectCost(runs, channelKey) ?? 0;
         const gate = budgetState(projected);
         if (!gate.ok) throw new Error(`subagent-native(${channelKey}): ${gate.reason}`);
-        inFlight.set(id, { channel: channelKey, projected });
+        inFlight.set(id, { channel: channelKey, projected, startedAt, cwd: String(request?.cwd || process.cwd()) });
 
         const cwd = String(request?.cwd || process.cwd());
         // 目录护栏：拒绝主目录 / 盘符根 / DSH 配置目录（子代理可写范围会远大于预期）
@@ -1198,6 +1198,14 @@ export function apply(ctx, rawConfig) {
               summary: summarize(runs),
               runs: runs.slice(-50).reverse(),
               decisions: decisions.slice(-50).reverse(),
+              running: [...inFlight.entries()].map(([runId, item]) => ({
+                runId,
+                channel: item.channel,
+                startedAt: item.startedAt ?? null,
+                elapsedMs: item.startedAt ? Date.now() - item.startedAt : null,
+                cwd: item.cwd ?? null,
+                projected: item.projected ?? 0,
+              })),
               budget: budgetState(),
               config: configSnapshot(),
               health,
