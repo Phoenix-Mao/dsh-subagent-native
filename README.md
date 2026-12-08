@@ -214,7 +214,7 @@ npm test          # 152 用例（1 个 POSIX-only 用例在 Windows 上跳过）
 - 用户主目录、盘符根目录（可写范围远大于预期）
 - `~/.dsh` 与 profile 目录（可能改写插件与凭据）
 
-可写运行（非只读）不再传 `--skip-git-repo-check`，保证改坏了还能用 git 回滚；只读运行才跳过。
+所有 codex 运行都会带 `--skip-git-repo-check`：codex 会拒绝在「非受信任目录」里启动，而实际工作目录（如 `D:\ATE_Work`）往往既不是 git 仓库也不受信任。改动可回滚由目录护栏与 git 快照承担（非 git 目录会在改动清单里明确写出来）。
 
 ## HTTP 写接口
 

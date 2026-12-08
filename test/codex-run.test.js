@@ -38,6 +38,7 @@ test('buildCodexArgs：模型与强度按 codex 的 argv 拼', () => {
   assert.deepEqual(buildCodexArgs({ cwd: 'C:\\work', model: 'gpt-6.2-sol', effort: 'high' }), [
     'exec',
     '--json',
+    '--skip-git-repo-check',
     '-C',
     'C:\\work',
     '--color',
@@ -53,11 +54,13 @@ test('buildCodexArgs：模型与强度按 codex 的 argv 拼', () => {
   assert.throws(() => buildCodexArgs({}), /缺少 cwd/);
 });
 
-test('buildCodexArgs：只有只读运行才跳过 git 检查', () => {
+test('buildCodexArgs：无论只读与否都跳过 git 检查（否则非受信任目录直接拒绝启动）', () => {
   const writable = buildCodexArgs({ cwd: 'C:\\repo', sandbox: 'workspace-write' });
-  assert.equal(writable.includes('--skip-git-repo-check'), false, '可写运行应留在 git 仓库里');
+  assert.ok(writable.includes('--skip-git-repo-check'), '可写运行也要带：工作目录常常不是受信任仓库');
   const readonly = buildCodexArgs({ cwd: 'C:\\repo', readOnly: true });
   assert.ok(readonly.includes('--skip-git-repo-check'));
+  const resumed = buildCodexArgs({ cwd: 'C:\\repo', resumeSessionId: 'abc' });
+  assert.ok(resumed.includes('--skip-git-repo-check'));
 });
 
 test('buildCodexArgs：方案段固定只读沙箱且忽略额外参数', () => {
