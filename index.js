@@ -44,7 +44,6 @@ import { splitTargets } from './lib/split.js';
 const CAPABILITIES = Object.freeze({
   agentOptions: false,
   agentPreset: false,
-  outputSchema: false,
   depthLimit: false,
 });
 
